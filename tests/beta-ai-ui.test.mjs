@@ -2811,6 +2811,45 @@ test('Composer prediction handles Lexical Tab async window, Backspace keyup rest
   assert.equal(editorWrap.querySelector('[data-testid="agy-composer-ghost-text"]'), null);
   assert.equal(editorWrap.hasAttribute('data-agy-ghost-active'), false);
 
+  // 6) Turn 3: keyup(Enter) arriving BEFORE async Lexical clear MUST keep recentSubmit intact so clearing never flashes old ghost;
+  //    subsequent non-submit typing keyup (when Enter did not actually submit) clears recentSubmit so Backspace-to-empty restores ghost.
+  storeSnap = {
+    source: 'store',
+    conversationId: 'conv-1',
+    turnId: 's-5-6',
+    pendingApproval: false,
+    interrupted: false,
+    hasAssistantReply: true,
+    turns: [{ user: 'Step 3', assistant: 'Done with step 3.' }]
+  };
+  nextSuggestion = '继续验证快速回车发送';
+  harness.setRunning(true);
+  harness.emit();
+  harness.setRunning(false);
+  harness.emit();
+  await flushMicrotasks();
+  assert.equal(editorWrap.querySelector('.agy-beta-ghost-label')?.textContent, '继续验证快速回车发送');
+
+  editor.textContent = '快速回车发送';
+  document.dispatchEvent({ type: 'input', isComposing: false, target: editor });
+  document.dispatchEvent({ type: 'keydown', key: 'Enter', shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, isComposing: false, target: editor });
+  // Release Enter while editor is STILL non-empty (before async clear)
+  document.dispatchEvent({ type: 'keyup', key: 'Enter', isComposing: false, target: editor });
+  // Async clear happens right after -> old ghost MUST NOT flash back!
+  editor.textContent = '';
+  document.dispatchEvent({ type: 'input', isComposing: false, target: editor });
+  controller.sync();
+  assert.equal(editorWrap.querySelector('[data-testid="agy-composer-ghost-text"]'), null);
+  assert.equal(editorWrap.hasAttribute('data-agy-ghost-active'), false);
+
+  // When Enter did not submit and user continues typing, subsequent keyup('a') clears recentSubmit -> Backspace-to-empty restores ghost
+  editor.textContent = 'a';
+  document.dispatchEvent({ type: 'keyup', key: 'a', isComposing: false, target: editor });
+  editor.textContent = '';
+  document.dispatchEvent({ type: 'keydown', key: 'Backspace', code: 'Backspace', isComposing: false, target: editor });
+  document.dispatchEvent({ type: 'keyup', key: 'Backspace', code: 'Backspace', isComposing: false, target: editor });
+  assert.equal(editorWrap.querySelector('.agy-beta-ghost-label')?.textContent, '继续验证快速回车发送');
+
   controller.dispose();
   assert.equal(document._listenerCount(), 0);
   assert.equal(timers.pendingCount(), 0);
