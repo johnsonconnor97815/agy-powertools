@@ -2474,3 +2474,92 @@ test('Composer prediction v2 forwards pendingApproval, caches abstained turns (e
 
   controller.dispose();
 });
+
+test('Composer prediction v2 keeps turnId stable across virtualized stepCount/inline-translate changes, never re-runs on click when ready/in-flight, and auto-predicts when switching back to a background-finished turn', async () => {
+  const harness = createHarness({
+    enabled: true,
+    language: 'zh-CN',
+    betaComposerPredict: true
+  }, { useFakeTimers: true });
+  const { h, document, api, env, requests, flushMicrotasks } = harness;
+
+  let bgRunning = [];
+  env.adapter.runningConversationIds = () => bgRunning;
+
+  const editor = h('div', { contenteditable: 'true', role: 'textbox' });
+  const editorWrap = h('div', {}, editor);
+  const inlineStatus = h('span', { 'data-agy-inline-translate': 'true' }, 'Running tests');
+  const proseMd = h('div', { 'data-markdown-root': 'true' }, h('p', {}, 'All 1040 tests passed. Ready to commit?'));
+  const stepsHost = h('div', { className: 'steps-host' },
+    h('div', { 'data-testid': 'user-input-step' }, h('div', { 'data-testid': 'user-message-bubble' }, 'Run tests')),
+    h('div', { 'data-testid': 'agent-response' }, inlineStatus, proseMd)
+  );
+  const convView = h('div', { 'data-testid': 'conversation-view' },
+    stepsHost,
+    h('div', { 'data-testid': 'agent-input-box' }, editorWrap)
+  );
+  document.body.appendChild(convView);
+
+  let deferred = null;
+  harness.setRequestHandler((method, params) => {
+    if (method === 'beta.predictIntent') {
+      if (deferred === 'arm') {
+        return new Promise(resolve => { deferred = { resolve, reqId: params.reqId }; });
+      }
+      return { ok: true, suggestion: '提交本次修复' };
+    }
+    return { ok: true };
+  });
+
+  const controller = api.mountBetaAi(env);
+
+  // 1. Turn-end starts prediction proactively; clicking composer while in-flight MUST NOT abort or re-run it
+  deferred = 'arm';
+  harness.setRunning(true);
+  harness.emit();
+  harness.setRunning(false);
+  harness.emit();
+  await flushMicrotasks();
+  assert.equal(requests.filter(r => r.method === 'beta.predictIntent').length, 1);
+
+  document.dispatchEvent({ type: 'pointerdown', button: 0, isTrusted: true, target: editor });
+  await flushMicrotasks();
+  assert.equal(requests.filter(r => r.method === 'beta.predictIntent').length, 1);
+  assert.equal(requests.filter(r => r.method === 'beta.abortPredict').length, 0);
+
+  // Resolve prediction -> ready ghost mounted
+  deferred.resolve({ ok: true, suggestion: '提交本次修复' });
+  await flushMicrotasks();
+  assert.equal(editorWrap.querySelector('.agy-beta-ghost-label')?.textContent, '提交本次修复');
+
+  // 2. Virtualized stepCount shifts (older step added) AND inline-translated text mutates -> clicking composer MUST NOT re-run prediction!
+  stepsHost.insertBefore(h('div', { 'data-testid': 'user-input-step' }, h('div', { 'data-testid': 'user-message-bubble' }, 'Earlier turn')), stepsHost.firstChild);
+  inlineStatus.textContent = '正在运行测试';
+  document.dispatchEvent({ type: 'pointerdown', button: 0, isTrusted: true, target: editor });
+  await flushMicrotasks();
+  assert.equal(requests.filter(r => r.method === 'beta.predictIntent').length, 1);
+  assert.equal(editorWrap.querySelector('.agy-beta-ghost-label')?.textContent, '提交本次修复');
+
+  // 3. Background conversation conv-bg runs while user is in conv-1, finishes, and user switches to conv-bg before DOM finishes hydrating -> auto-predicts once hydrated without clicking!
+  deferred = null;
+  bgRunning = ['conv-bg'];
+  harness.emit();
+  bgRunning = [];
+
+  // Simulate route switch to conv-bg when stepsHost is momentarily empty before React renders conv-bg turns
+  while (stepsHost.firstChild) stepsHost.removeChild(stepsHost.firstChild);
+  harness.setConvId('conv-bg');
+  harness.emit();
+  await flushMicrotasks();
+  assert.equal(requests.filter(r => r.method === 'beta.predictIntent').length, 1);
+
+  // React mounts conv-bg messages -> next sync automatically triggers turn-end prediction with ZERO user clicks!
+  stepsHost.appendChild(h('div', { 'data-testid': 'user-input-step' }, h('div', { 'data-testid': 'user-message-bubble' }, 'Deploy build')));
+  stepsHost.appendChild(h('div', { 'data-testid': 'agent-response' }, h('div', { 'data-markdown-root': 'true' }, h('p', {}, 'Build deployed cleanly.'))));
+  controller.sync();
+  await flushMicrotasks();
+  assert.equal(requests.filter(r => r.method === 'beta.predictIntent').length, 2);
+  assert.equal(editorWrap.querySelector('.agy-beta-ghost-label')?.textContent, '提交本次修复');
+
+  controller.dispose();
+});

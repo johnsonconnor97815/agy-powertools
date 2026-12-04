@@ -5166,4 +5166,49 @@ test('Intent Prediction v2: Pre-Gate, Strong Cue, parsePredictedIntent abstentio
   assert.equal(afterReset.ok, true);
   assert.equal(afterReset.suggestion, 'Commit the changes');
   assert.equal(fetchCalls, 3);
+
+  // Transcript flush-lag race: transcript still stopped after tool call with intermediate progress text,
+  // while DOM already rendered the final assistant reply -> must NOT falsely abstain as interrupted-turn
+  modelReply = 'Push the branch now';
+  const flushLagRes = await predictor.predict({
+    conversationId: 'conv-flush-lag',
+    turnId: 't-lag',
+    language: 'en',
+    sessionContext: {
+      source: 'transcript',
+      turnCount: 2,
+      hasToolCalls: true,
+      remainingSteps: [],
+      actionDigest: [{ kind: 'command', failed: false, text: 'ran tests (ok)' }],
+      latestTurnStatus: 'stopped',
+      turns: [{ user: 'Fix the bug', assistant: 'Inspecting logs and running tests...' }]
+    },
+    turns: [{ user: 'Fix the bug', assistant: 'Fixed the root cause and all 1040 tests pass. Ready to push?' }],
+    aiConfig
+  });
+  assert.equal(flushLagRes.ok, true);
+  assert.equal(flushLagRes.suggestion, 'Push the branch now');
+  assert.equal(fetchCalls, 4);
+
+  // Genuinely stopped turn (DOM has no newer text beyond transcript) MUST still abstain as interrupted-turn
+  const genuineStopRes = await predictor.predict({
+    conversationId: 'conv-flush-lag',
+    turnId: 't-stop',
+    language: 'en',
+    sessionContext: {
+      source: 'transcript',
+      turnCount: 2,
+      hasToolCalls: true,
+      remainingSteps: [],
+      actionDigest: [{ kind: 'command', failed: false, text: 'ran tests (ok)' }],
+      latestTurnStatus: 'stopped',
+      turns: [{ user: 'Fix the bug', assistant: 'Inspecting logs and running tests...' }]
+    },
+    turns: [{ user: 'Fix the bug', assistant: 'Inspecting logs and running tests...' }],
+    aiConfig
+  });
+  assert.equal(genuineStopRes.ok, true);
+  assert.equal(genuineStopRes.abstained, true);
+  assert.equal(genuineStopRes.reason, 'interrupted-turn');
+  assert.equal(fetchCalls, 4);
 });
