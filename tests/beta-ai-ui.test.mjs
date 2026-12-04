@@ -2377,9 +2377,12 @@ test('Composer prediction v2 forwards pendingApproval, caches abstained turns (e
 
   const controller = api.mountBetaAi(env);
 
-  // 1. Powertools' own modal MUST NOT count as native pendingApproval
+  // 1. Powertools' own modal and native composer toolbar controls (permissions-selector-trigger) MUST NOT count as native pendingApproval
   const ptModal = h('div', { 'data-agy-powertools-root': 'panel', role: 'dialog', 'aria-modal': 'true' }, 'Powertools');
   document.body.appendChild(ptModal);
+  const permTrigger = h('button', { 'data-testid': 'permissions-selector-trigger' }, '自动');
+  const composerToolbar = h('div', { className: 'surface-composer-card' }, permTrigger);
+  convView.appendChild(composerToolbar);
   const nativeApproval = h('div', { 'data-permission-prompt': 'true' }, 'Allow command?');
   convView.appendChild(nativeApproval);
 
@@ -2394,7 +2397,7 @@ test('Composer prediction v2 forwards pendingApproval, caches abstained turns (e
   assert.equal(predReqs[0].params.pendingApproval, true);
   assert.equal(editorWrap.querySelector('[data-testid="agy-composer-ghost-text"]'), null);
 
-  // Removing native approval allows retrying the same turn (pending-approval is not permanently cached!)
+  // Removing native approval (while keeping permissions-selector-trigger!) MUST yield pendingApproval: false
   nativeApproval.remove();
   nextPredictReply = { ok: true, suggestion: '', skipped: true, abstained: true, reason: 'standalone-qa' };
   document.dispatchEvent({ type: 'pointerdown', button: 0, isTrusted: true, target: editor });
