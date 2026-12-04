@@ -2660,3 +2660,143 @@ test('Composer prediction v2 uses adapter.predictionSnapshot as authority, preve
   controller.dispose();
   assert.equal(document._listenerCount(), 0);
 });
+
+// ---------------------------------------------------------------------------
+// 22. Real Lexical Backspace Keyup, Tab Accept Window, IME Cancel & Send Button
+// ---------------------------------------------------------------------------
+test('Composer prediction handles Lexical Tab async window, Backspace keyup restore without input, IME cancel Escape/Enter guards, and send-button submit grace', async () => {
+  const harness = createHarness({
+    enabled: true,
+    language: 'zh-CN',
+    betaComposerPredict: true
+  }, { useFakeTimers: true, initialNow: 80000 });
+  const { h, document, api, env, timers, requests, advanceNow, flushMicrotasks } = harness;
+
+  let storeSnap = {
+    source: 'store',
+    conversationId: 'conv-1',
+    turnId: 's-1-2',
+    pendingApproval: false,
+    interrupted: false,
+    hasAssistantReply: true,
+    turns: [{ user: 'Step 1', assistant: 'Done with step 1.' }]
+  };
+  env.adapter.predictionSnapshot = cid => (cid === 'conv-1' ? storeSnap : null);
+
+  const editor = h('div', { contenteditable: 'true', role: 'textbox' });
+  const editorWrap = h('div', {}, editor);
+  const sendBtn = h('button', { 'data-testid': 'send-button', 'aria-label': 'Send message', type: 'button' }, '');
+  const composerCard = h('div', { className: 'surface-composer-card' },
+    h('div', { 'data-testid': 'agent-input-box' }, editorWrap),
+    sendBtn
+  );
+  const convView = h('div', { 'data-testid': 'conversation-view' }, composerCard);
+  document.body.appendChild(convView);
+
+  let nextSuggestion = '运行单元测试检查';
+  harness.setRequestHandler(method => {
+    if (method === 'beta.predictIntent') {
+      return { ok: true, suggestion: nextSuggestion };
+    }
+    return { ok: true };
+  });
+
+  const controller = api.mountBetaAi(env);
+
+  // Turn 1 ends -> mounts ready ghost
+  harness.setRunning(true);
+  harness.emit();
+  harness.setRunning(false);
+  harness.emit();
+  await flushMicrotasks();
+  assert.equal(requests.filter(r => r.method === 'beta.predictIntent').length, 1);
+  assert.equal(editorWrap.querySelector('.agy-beta-ghost-label')?.textContent, '运行单元测试检查');
+
+  // 1) Lexical Tab accept: execCommand fires input synchronously, then Lexical transiently resets DOM to empty
+  //    before async microtask commit, while MutationObserver/sync runs -> MUST NOT re-mount ghost!
+  document.activeElement = editor;
+  document.execCommand = (_cmd, _ui, val) => {
+    editor.textContent = val;
+    document.dispatchEvent({ type: 'input', inputType: 'insertText', data: val, isComposing: false, target: editor });
+    editor.textContent = '';
+    return true;
+  };
+  document.dispatchEvent({ type: 'keydown', key: 'Tab', shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, isComposing: false, target: editor });
+  controller.sync();
+  assert.equal(editorWrap.querySelector('[data-testid="agy-composer-ghost-text"]'), null);
+  assert.equal(editorWrap.hasAttribute('data-agy-ghost-active'), false);
+
+  // Lexical finishes committing text asynchronously
+  editor.textContent = '运行单元测试检查';
+
+  // 2) Lexical Backspace deletes back to empty WITHOUT firing input -> keyup restores cached ghost (0 RPCs)!
+  advanceNow(100);
+  editor.textContent = '';
+  document.dispatchEvent({ type: 'keydown', key: 'Backspace', code: 'Backspace', isComposing: false, target: editor });
+  document.dispatchEvent({ type: 'keyup', key: 'Backspace', code: 'Backspace', isComposing: false, target: editor });
+  assert.equal(requests.filter(r => r.method === 'beta.predictIntent').length, 1);
+  assert.equal(editorWrap.querySelector('.agy-beta-ghost-label')?.textContent, '运行单元测试检查');
+
+  // 3) Chinese IME cancel-to-empty restores ghost WITHOUT an input event, and immediate Escape within 50ms does not dismiss permanently
+  document.dispatchEvent({ type: 'compositionstart', target: editor });
+  assert.equal(editorWrap.querySelector('[data-testid="agy-composer-ghost-text"]'), null);
+  editor.textContent = '\u200b';
+  document.dispatchEvent({ type: 'compositionend', data: '', target: editor });
+  assert.equal(editorWrap.querySelector('.agy-beta-ghost-label')?.textContent, '运行单元测试检查');
+
+  advanceNow(20);
+  document.dispatchEvent({ type: 'keydown', key: 'Escape', isComposing: false, target: editor });
+  assert.equal(editorWrap.querySelector('.agy-beta-ghost-label')?.textContent, '运行单元测试检查');
+
+  // Real Escape after guard window permanently dismisses for this turn -> Backspace keyup must stay dismissed
+  advanceNow(60);
+  document.dispatchEvent({ type: 'keydown', key: 'Escape', isComposing: false, target: editor });
+  assert.equal(editorWrap.querySelector('[data-testid="agy-composer-ghost-text"]'), null);
+  document.dispatchEvent({ type: 'keydown', key: 'Backspace', code: 'Backspace', isComposing: false, target: editor });
+  document.dispatchEvent({ type: 'keyup', key: 'Backspace', code: 'Backspace', isComposing: false, target: editor });
+  assert.equal(editorWrap.querySelector('[data-testid="agy-composer-ghost-text"]'), null);
+
+  // 4) Turn 2: IME commit with Enter key within 50ms must NOT arm recentSubmit, so Backspace-to-empty still restores ghost
+  storeSnap = {
+    source: 'store',
+    conversationId: 'conv-1',
+    turnId: 's-3-4',
+    pendingApproval: false,
+    interrupted: false,
+    hasAssistantReply: true,
+    turns: [{ user: 'Step 2', assistant: 'Done with step 2.' }]
+  };
+  nextSuggestion = '继续检查输入法场景';
+  harness.setRunning(true);
+  harness.emit();
+  harness.setRunning(false);
+  harness.emit();
+  await flushMicrotasks();
+  assert.equal(editorWrap.querySelector('.agy-beta-ghost-label')?.textContent, '继续检查输入法场景');
+
+  document.dispatchEvent({ type: 'compositionstart', target: editor });
+  editor.textContent = 'abc';
+  document.dispatchEvent({ type: 'compositionend', data: 'abc', target: editor });
+  advanceNow(15);
+  document.dispatchEvent({ type: 'keydown', key: 'Enter', shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, isComposing: false, target: editor });
+  editor.textContent = '';
+  document.dispatchEvent({ type: 'keydown', key: 'Backspace', code: 'Backspace', isComposing: false, target: editor });
+  document.dispatchEvent({ type: 'keyup', key: 'Backspace', code: 'Backspace', isComposing: false, target: editor });
+  assert.equal(editorWrap.querySelector('.agy-beta-ghost-label')?.textContent, '继续检查输入法场景');
+
+  // 5) Clicking native send-button while editor is non-empty arms submit grace so clearing editor before running=true never flashes old ghost
+  editor.textContent = '发送这条消息';
+  document.dispatchEvent({ type: 'input', isComposing: false, target: editor });
+  assert.equal(editorWrap.querySelector('[data-testid="agy-composer-ghost-text"]'), null);
+
+  document.dispatchEvent({ type: 'pointerdown', button: 0, isTrusted: true, target: sendBtn });
+  editor.textContent = '';
+  document.dispatchEvent({ type: 'input', isComposing: false, target: editor });
+  controller.sync();
+  assert.equal(editorWrap.querySelector('[data-testid="agy-composer-ghost-text"]'), null);
+  assert.equal(editorWrap.hasAttribute('data-agy-ghost-active'), false);
+
+  controller.dispose();
+  assert.equal(document._listenerCount(), 0);
+  assert.equal(timers.pendingCount(), 0);
+});
