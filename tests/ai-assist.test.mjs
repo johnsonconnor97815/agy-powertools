@@ -46,9 +46,17 @@ import {
 
 import {
   buildMinimalContextSummary,
+  buildSessionBrief,
   createIntentPredictor,
+  evaluatePreGate,
+  extractUserConstraints,
+  hasStrongCue,
   parsePredictedIntent
 } from '../lib/intent-predictor.mjs';
+import {
+  extractIntentSessionContextFromSteps,
+  readIntentSessionContext
+} from '../lib/session-parser.mjs';
 
 import { createSettingsStore } from '../lib/settings.mjs';
 import { startNativeIntegration } from '../lib/native-host.mjs';
@@ -3256,17 +3264,28 @@ test('native-host Beta AI RPCs manage providers, model discovery, tests, transla
       conversationId: 'conv-beta',
       turnId: 'turn-1',
       language: 'en',
+      pendingApproval: true,
       turns: [{ user: 'Done with backend', assistant: 'Backend is ready.' }]
     });
     assert.equal(prRes.ok, true);
     assert.equal(prRes.suggestion, 'Run the test suite next');
     assert.equal(predictCalls.length, 1);
+    assert.equal(predictCalls[0].pendingApproval, true);
     assert.deepEqual(predictCalls[0].aiConfig, {
       provider: 'openai-responses',
       baseUrl: 'https://api.openai.com/v1',
       model: 'gpt-4.1-mini',
       apiKey: 'sk-resp-live'
     });
+
+    const fbRes = await rpc({
+      method: 'beta.predictFeedback',
+      conversationId: 'conv-beta',
+      turnId: 'turn-1',
+      outcome: 'ignored'
+    });
+    assert.equal(fbRes.ok, true);
+    assert.equal(fbRes.conversationId, 'conv-beta');
 
     // 6. beta.providerDelete uses providerId (never top-level numeric request.id), removes provider, and clears only matching settings
     const delNoId = await rpc({ method: 'beta.providerDelete' });
@@ -4895,4 +4914,256 @@ test('createThinkingTranslator forwards lightweightReasoningEffort for GPT-6 tit
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('Intent Prediction v2: session-parser extracts Session Goal, Remaining Steps, Action Digest, and turn status cleanly', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-intent-session-'));
+  try {
+    const convId = 'conv-v2-sample';
+    const logsDir = join(dir, 'brain', convId, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    const steps = [
+      { type: 'USER_INPUT', content: '<USER_REQUEST>Refactor auth middleware. 不要修改数据库 schema。</USER_REQUEST>' },
+      {
+        type: 'PLANNER_RESPONSE',
+        content: 'Planning the refactor.',
+        tool_calls: [
+          {
+            name: 'update_steps',
+            args: {
+              steps: JSON.stringify([
+                { title: 'Inspect auth middleware', status: 'done' },
+                { title: 'Update token validation', status: 'in_progress' },
+                { title: 'Run auth test suite', status: 'pending' }
+              ])
+            }
+          },
+          { name: 'edit_file', args: { Path: '/repo/lib/auth.mjs' } }
+        ]
+      },
+      { type: 'GENERIC', content: 'OK' },
+      { type: 'GENERIC', content: 'Made 1 replacement in /repo/lib/auth.mjs' },
+      { type: 'PLANNER_RESPONSE', content: 'Updated auth.mjs.' },
+      { type: 'USER_INPUT', content: 'Run the auth tests now' },
+      {
+        type: 'PLANNER_RESPONSE',
+        content: '',
+        tool_calls: [{ name: 'run_command', args: { toolSummary: 'Auth tests', CommandLine: 'npm test' } }]
+      },
+      { type: 'GENERIC', content: 'Command exited with code 1.\nFAIL auth.test.mjs' },
+      { type: 'PLANNER_RESPONSE', content: '1 test failed in auth.test.mjs. Should I fix the mock token expiry?' }
+    ];
+    writeFileSync(join(logsDir, 'transcript.jsonl'), steps.map(s => JSON.stringify(s)).join('\n') + '\n', 'utf8');
+
+    const ctx = readIntentSessionContext(convId, { appDataDir: dir });
+    assert.ok(ctx);
+    assert.equal(ctx.source, 'transcript');
+    assert.equal(ctx.sessionGoal, 'Refactor auth middleware. 不要修改数据库 schema。');
+    assert.equal(ctx.turnCount, 2);
+    assert.equal(ctx.hasToolCalls, true);
+    assert.equal(ctx.latestTurnStatus, 'complete');
+    assert.deepEqual(ctx.remainingSteps, [
+      { status: 'running', title: 'Update token validation' },
+      { status: 'pending', title: 'Run auth test suite' }
+    ]);
+    assert.equal(ctx.actionDigest.some(a => a.kind === 'edit' && a.text === 'edited auth.mjs'), true);
+    assert.equal(ctx.actionDigest.some(a => a.kind === 'command' && a.failed === true && /Auth tests.*exit 1/.test(a.text)), true);
+    assert.equal(ctx.turns.length, 2);
+
+    // Invalid ID or missing transcript returns null safely
+    assert.equal(readIntentSessionContext('../escape', { appDataDir: dir }), null);
+    assert.equal(readIntentSessionContext('nonexistent-conv', { appDataDir: dir }), null);
+
+    // Interrupted turns (ERROR_MESSAGE or stream-interrupted USER_INPUT or stopped after tool call)
+    const errorCtx = extractIntentSessionContextFromSteps([
+      { type: 'USER_INPUT', content: 'Build project' },
+      { type: 'PLANNER_RESPONSE', content: '', tool_calls: [{ name: 'run_command', args: { toolSummary: 'Build' } }] },
+      { type: 'GENERIC', content: 'running' },
+      { type: 'USER_INPUT', content: 'Error: The stream was interrupted' }
+    ]);
+    assert.equal(errorCtx.turnCount, 1);
+    assert.equal(errorCtx.latestTurnStatus, 'error');
+
+    const stoppedCtx = extractIntentSessionContextFromSteps([
+      { type: 'USER_INPUT', content: 'Check logs' },
+      { type: 'PLANNER_RESPONSE', content: '', tool_calls: [{ name: 'read_file', args: { Path: '/repo/a.log' } }] },
+      { type: 'GENERIC', content: 'file text' }
+    ]);
+    assert.equal(stoppedCtx.latestTurnStatus, 'stopped');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Intent Prediction v2: extractUserConstraints and buildSessionBrief preserve multi-turn constraints under default 3000-char budget', () => {
+  const userMessages = [
+    'Please implement intent prediction v2. Do not modify ubuntu-setup. Keep single-line UI without new settings.',
+    '优先保证高精确率，不要引入外部 git 子进程。',
+    'Continue with stage 1.',
+    'Continue with stage 2.',
+    'Run the tests now.'
+  ];
+  const constraints = extractUserConstraints(userMessages);
+  assert.ok(constraints.some(c => /Do not modify ubuntu-setup/i.test(c)));
+  assert.ok(constraints.some(c => /Keep single-line UI/i.test(c)));
+  assert.ok(constraints.some(c => /不要引入外部 git 子进程/.test(c)));
+
+  const brief = buildSessionBrief({
+    source: 'transcript',
+    sessionGoal: userMessages[0],
+    userMessages,
+    remainingSteps: [{ status: 'pending', title: 'Run Replay Eval' }],
+    actionDigest: [
+      { kind: 'edit', failed: false, text: 'edited intent-predictor.mjs' },
+      { kind: 'command', failed: false, text: 'ran unit tests (ok)' }
+    ],
+    turns: [
+      { user: userMessages[2], assistant: 'Finished stage 1.' },
+      { user: userMessages[3], assistant: 'Finished stage 2.' },
+      { user: userMessages[4], assistant: `Detailed test log: ${'passing case output. '.repeat(250)}All 1050 tests passed. Should we run Replay Eval next?` }
+    ]
+  });
+
+  assert.ok(brief.length <= 3000);
+  assert.ok(brief.includes('Session Goal:'));
+  assert.ok(brief.includes('User Constraints:'));
+  assert.ok(brief.includes('Remaining Steps:'));
+  assert.ok(brief.includes('Recent Action Digest:'));
+  assert.ok(brief.includes('Recent Turns:'));
+  assert.ok(brief.includes('Do not modify ubuntu-setup'));
+  assert.ok(brief.includes('Should we run Replay Eval next?'));
+});
+
+test('Intent Prediction v2: Pre-Gate, Strong Cue, parsePredictedIntent abstention, and Soft Backoff work end to end', async () => {
+  // 1. parsePredictedIntent recognizes NONE abstention, anchored praise/acks, and assistant voice without false drops
+  for (const dropped of ['NONE', '[NONE]', 'no suggestion', '无建议', 'Thanks!', 'Looks good!', 'LGTM', '好的', '谢谢！', '收到', 'Let me check the logs', "I'll fix that next", '我来帮你排查']) {
+    assert.equal(parsePredictedIntent(dropped), '', `should drop: ${dropped}`);
+  }
+  assert.equal(parsePredictedIntent('好的，继续修复单元测试'), '好的，继续修复单元测试');
+  assert.equal(parsePredictedIntent('Thanks, now run the integration tests'), 'Thanks, now run the integration tests');
+  assert.equal(parsePredictedIntent('Add a greater-than check for timeout'), 'Add a greater-than check for timeout');
+
+  // 2. Pre-Gate rules
+  const standaloneQa = {
+    source: 'transcript',
+    turnCount: 1,
+    hasToolCalls: false,
+    remainingSteps: [],
+    actionDigest: [],
+    latestTurnStatus: 'complete',
+    turns: [{ user: 'What is HTTP 429?', assistant: 'HTTP 429 Too Many Requests indicates rate limiting.' }]
+  };
+  assert.deepEqual(evaluatePreGate(standaloneQa), { allow: false, reason: 'standalone-qa', strongCue: false });
+
+  const qaWithOffer = {
+    ...standaloneQa,
+    turns: [{ user: 'What is HTTP 429?', assistant: 'HTTP 429 means rate limited. Would you like me to add exponential backoff?' }]
+  };
+  assert.equal(hasStrongCue(qaWithOffer), true);
+  assert.equal(evaluatePreGate(qaWithOffer).allow, true);
+
+  assert.deepEqual(evaluatePreGate(qaWithOffer, { pendingApproval: true }), { allow: false, reason: 'pending-approval', strongCue: true });
+  assert.deepEqual(evaluatePreGate({ ...qaWithOffer, latestTurnStatus: 'error' }), { allow: false, reason: 'interrupted-turn', strongCue: true });
+
+  const routineWork = {
+    source: 'transcript',
+    turnCount: 3,
+    hasToolCalls: true,
+    remainingSteps: [],
+    actionDigest: [{ kind: 'command', failed: false, text: 'ran tests (ok)' }],
+    latestTurnStatus: 'complete',
+    turns: [{ user: 'Check output', assistant: 'Output matches expectations.' }]
+  };
+  assert.equal(evaluatePreGate(routineWork, { inSoftBackoff: true }).allow, false);
+  assert.equal(evaluatePreGate(routineWork, { inSoftBackoff: true }).reason, 'soft-backoff');
+
+  const unverifiedEdit = {
+    ...routineWork,
+    actionDigest: [{ kind: 'edit', failed: false, text: 'edited auth.mjs' }]
+  };
+  assert.equal(hasStrongCue(unverifiedEdit), true);
+  assert.equal(evaluatePreGate(unverifiedEdit, { inSoftBackoff: true }).allow, true);
+
+  // 3. Predictor end-to-end: model NONE abstention + Soft Backoff (3 ignores -> bypass on Strong Cue -> reset on adopted) + transcript-DOM lag merge
+  let fetchCalls = 0;
+  let capturedPrompts = [];
+  let modelReply = 'NONE';
+  const predictor = createIntentPredictor();
+  const aiConfig = {
+    provider: 'openai-responses',
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'gpt-4.1-mini',
+    apiKey: 'sk-test',
+    fetcher: async (_url, init) => {
+      fetchCalls += 1;
+      const body = JSON.parse(init.body);
+      capturedPrompts.push(String(body.input || ''));
+      return makeJsonResponse({ output_text: modelReply });
+    }
+  };
+
+  // Model abstains with NONE -> abstained: true, not cached
+  const abstainRes = await predictor.predict({
+    conversationId: 'conv-backoff',
+    turnId: 't1',
+    language: 'en',
+    sessionContext: routineWork,
+    turns: routineWork.turns,
+    aiConfig
+  });
+  assert.equal(abstainRes.ok, true);
+  assert.equal(abstainRes.suggestion, '');
+  assert.equal(abstainRes.abstained, true);
+  assert.equal(abstainRes.reason, 'model-abstain');
+  assert.equal(predictor.cacheSize(), 0);
+  assert.equal(fetchCalls, 1);
+
+  // Trigger 3 consecutive ignores -> Soft Backoff activates
+  assert.equal(predictor.recordFeedback({ conversationId: 'conv-backoff', outcome: 'ignored' }).inSoftBackoff, false);
+  assert.equal(predictor.recordFeedback({ conversationId: 'conv-backoff', outcome: 'dismissed' }).inSoftBackoff, false);
+  assert.equal(predictor.recordFeedback({ conversationId: 'conv-backoff', outcome: 'ignored' }).inSoftBackoff, true);
+
+  // Routine turn abstains locally with 0 API calls
+  const backoffRes = await predictor.predict({
+    conversationId: 'conv-backoff',
+    turnId: 't2',
+    language: 'en',
+    sessionContext: routineWork,
+    turns: routineWork.turns,
+    aiConfig
+  });
+  assert.equal(backoffRes.ok, true);
+  assert.equal(backoffRes.abstained, true);
+  assert.equal(backoffRes.reason, 'soft-backoff');
+  assert.equal(fetchCalls, 1);
+
+  // Strong Cue bypasses Soft Backoff and merges fresher DOM turn when transcript lags
+  modelReply = 'Run the unit tests now';
+  const bypassRes = await predictor.predict({
+    conversationId: 'conv-backoff',
+    turnId: 't3',
+    language: 'en',
+    sessionContext: unverifiedEdit,
+    turns: [{ user: 'Apply final cleanup', assistant: 'Cleaned up auth.mjs.' }],
+    aiConfig
+  });
+  assert.equal(bypassRes.ok, true);
+  assert.equal(bypassRes.suggestion, 'Run the unit tests now');
+  assert.equal(fetchCalls, 2);
+  assert.ok(capturedPrompts[1].includes('Apply final cleanup'));
+
+  // Adoption resets Soft Backoff immediately
+  assert.equal(predictor.recordFeedback({ conversationId: 'conv-backoff', outcome: 'adopted' }).inSoftBackoff, false);
+  modelReply = 'Commit the changes';
+  const afterReset = await predictor.predict({
+    conversationId: 'conv-backoff',
+    turnId: 't4',
+    language: 'en',
+    sessionContext: routineWork,
+    turns: routineWork.turns,
+    aiConfig
+  });
+  assert.equal(afterReset.ok, true);
+  assert.equal(afterReset.suggestion, 'Commit the changes');
+  assert.equal(fetchCalls, 3);
 });

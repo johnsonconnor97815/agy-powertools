@@ -2347,3 +2347,127 @@ test('Inline activity translation translates steps/focus/loading/summaries, pres
   assert.equal(externalTipSpan.getAttribute('data-pt-tip'), 'Native Powertools Tip');
   assert.equal(timers.pendingCount(), 0);
 });
+
+// ---------------------------------------------------------------------------
+// 19. Intent Prediction v2 Frontend: pendingApproval, abstained caching, and feedback reporting
+// ---------------------------------------------------------------------------
+test('Composer prediction v2 forwards pendingApproval, caches abstained turns (except pending-approval), and reports adopted/dismissed/ignored/reset feedback once per turn', async () => {
+  const harness = createHarness({
+    enabled: true,
+    language: 'zh-CN',
+    betaComposerPredict: true
+  }, { useFakeTimers: true });
+  const { h, document, api, env, requests, flushMicrotasks } = harness;
+
+  const editor = h('div', { contenteditable: 'true', role: 'textbox' });
+  const editorWrap = h('div', {}, editor);
+  const assistantEl = h('div', { 'data-testid': 'planner-response-text' }, 'Finished edit 1.');
+  const convView = h('div', { 'data-testid': 'conversation-view' },
+    h('div', { 'data-testid': 'user-input-step' }, 'Step 1'),
+    h('div', { 'data-testid': 'agent-response' }, assistantEl),
+    h('div', { 'data-testid': 'agent-input-box' }, editorWrap)
+  );
+  document.body.appendChild(convView);
+
+  let nextPredictReply = { ok: true, suggestion: '', skipped: true, abstained: true, reason: 'pending-approval' };
+  harness.setRequestHandler(method => {
+    if (method === 'beta.predictIntent') return nextPredictReply;
+    return { ok: true };
+  });
+
+  const controller = api.mountBetaAi(env);
+
+  // 1. Powertools' own modal MUST NOT count as native pendingApproval
+  const ptModal = h('div', { 'data-agy-powertools-root': 'panel', role: 'dialog', 'aria-modal': 'true' }, 'Powertools');
+  document.body.appendChild(ptModal);
+  const nativeApproval = h('div', { 'data-permission-prompt': 'true' }, 'Allow command?');
+  convView.appendChild(nativeApproval);
+
+  harness.setRunning(true);
+  harness.emit();
+  harness.setRunning(false);
+  harness.emit();
+  await flushMicrotasks();
+
+  let predReqs = requests.filter(r => r.method === 'beta.predictIntent');
+  assert.equal(predReqs.length, 1);
+  assert.equal(predReqs[0].params.pendingApproval, true);
+  assert.equal(editorWrap.querySelector('[data-testid="agy-composer-ghost-text"]'), null);
+
+  // Removing native approval allows retrying the same turn (pending-approval is not permanently cached!)
+  nativeApproval.remove();
+  nextPredictReply = { ok: true, suggestion: '', skipped: true, abstained: true, reason: 'standalone-qa' };
+  document.dispatchEvent({ type: 'pointerdown', button: 0, isTrusted: true, target: editor });
+  await flushMicrotasks();
+
+  predReqs = requests.filter(r => r.method === 'beta.predictIntent');
+  assert.equal(predReqs.length, 2);
+  assert.equal(predReqs[1].params.pendingApproval, false);
+
+  // standalone-qa abstention IS cached: repeated clicks on same turn do NOT re-request
+  document.dispatchEvent({ type: 'pointerdown', button: 0, isTrusted: true, target: editor });
+  await flushMicrotasks();
+  assert.equal(requests.filter(r => r.method === 'beta.predictIntent').length, 2);
+
+  // 2. Turn 2 ready suggestion -> Tab reports 'adopted' exactly once (even if user clears & re-types)
+  assistantEl.textContent = 'Finished edit 2.';
+  nextPredictReply = { ok: true, suggestion: '跑全量单测' };
+  harness.setRunning(true);
+  harness.emit();
+  harness.setRunning(false);
+  harness.emit();
+  await flushMicrotasks();
+
+  document.activeElement = editor;
+  document.execCommand = (_cmd, _ui, val) => { editor.textContent = val; return true; };
+  document.dispatchEvent({ type: 'keydown', key: 'Tab', shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, isComposing: false, target: editor });
+  editor.textContent = '';
+  document.dispatchEvent({ type: 'input', target: editor });
+  editor.textContent = 'manual';
+  document.dispatchEvent({ type: 'input', target: editor });
+
+  let fbReqs = requests.filter(r => r.method === 'beta.predictFeedback');
+  assert.equal(fbReqs.length, 1);
+  assert.equal(fbReqs[0].params.outcome, 'adopted');
+
+  // 3. Turn 3 ready suggestion -> Escape reports 'dismissed' once
+  editor.textContent = '';
+  assistantEl.textContent = 'Finished edit 3.';
+  nextPredictReply = { ok: true, suggestion: '查看 diff' };
+  harness.setRunning(true);
+  harness.emit();
+  harness.setRunning(false);
+  harness.emit();
+  await flushMicrotasks();
+
+  document.dispatchEvent({ type: 'keydown', key: 'Escape', target: editor });
+  fbReqs = requests.filter(r => r.method === 'beta.predictFeedback');
+  assert.equal(fbReqs.length, 2);
+  assert.equal(fbReqs[1].params.outcome, 'dismissed');
+
+  // 4. Turn 4 ready suggestion -> typing reports 'ignored' once; switching conv sends 'reset'
+  assistantEl.textContent = 'Finished edit 4.';
+  nextPredictReply = { ok: true, suggestion: '提交变更' };
+  harness.setRunning(true);
+  harness.emit();
+  harness.setRunning(false);
+  harness.emit();
+  await flushMicrotasks();
+
+  document.dispatchEvent({ type: 'compositionstart', target: editor });
+  editor.textContent = '我';
+  document.dispatchEvent({ type: 'input', target: editor });
+  fbReqs = requests.filter(r => r.method === 'beta.predictFeedback');
+  assert.equal(fbReqs.length, 3);
+  assert.equal(fbReqs[2].params.outcome, 'ignored');
+
+  // Switching conversation sends 'reset' for conv-1
+  harness.setConvId('conv-2');
+  harness.emit();
+  fbReqs = requests.filter(r => r.method === 'beta.predictFeedback');
+  assert.equal(fbReqs.length, 4);
+  assert.equal(fbReqs[3].params.conversationId, 'conv-1');
+  assert.equal(fbReqs[3].params.outcome, 'reset');
+
+  controller.dispose();
+});
