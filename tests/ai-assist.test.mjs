@@ -5212,3 +5212,55 @@ test('Intent Prediction v2: Pre-Gate, Strong Cue, parsePredictedIntent abstentio
   assert.equal(genuineStopRes.reason, 'interrupted-turn');
   assert.equal(fetchCalls, 4);
 });
+
+test('Intent Prediction v2: system prompt asks for a fallback suggestion instead of NONE in both structured and DOM modes', async () => {
+  const seenInstructions = [];
+  const predictor = createIntentPredictor();
+  const aiConfig = {
+    provider: 'openai-responses',
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'gpt-4.1-mini',
+    apiKey: 'sk-test',
+    fetcher: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      seenInstructions.push(String(body.instructions || ''));
+      return makeJsonResponse({ output_text: 'Verify the fix' });
+    }
+  };
+
+  const structuredRes = await predictor.predict({
+    conversationId: 'conv-fallback-prompt',
+    turnId: 't-structured',
+    language: 'en',
+    sessionContext: {
+      source: 'transcript',
+      turnCount: 3,
+      hasToolCalls: true,
+      actionDigest: [{ kind: 'command', failed: false, text: 'ran tests (ok)' }],
+      latestTurnStatus: 'complete',
+      turns: [{ user: 'Run tests', assistant: 'All tests pass. Let me know what you observe.' }]
+    },
+    aiConfig
+  });
+  assert.equal(structuredRes.ok, true);
+  assert.equal(structuredRes.suggestion, 'Verify the fix');
+
+  const domRes = await predictor.predict({
+    conversationId: 'conv-fallback-prompt',
+    turnId: 't-dom',
+    language: 'en',
+    turns: [{ user: 'Run tests', assistant: 'All tests pass. Let me know what you observe.' }],
+    aiConfig
+  });
+  assert.equal(domRes.ok, true);
+  assert.equal(domRes.suggestion, 'Verify the fix');
+
+  assert.equal(seenInstructions.length, 2);
+  for (const instr of seenInstructions) {
+    assert.ok(instr.includes('Never output NONE'));
+    assert.ok(/fallback/i.test(instr));
+    assert.equal(instr.includes('output exactly: NONE'), false);
+    assert.equal(instr.split('\n').some(line => /or NONE\.\s*$/.test(line)), false);
+    assert.ok(/never invent unmentioned errors/i.test(instr));
+  }
+});

@@ -9,8 +9,12 @@ A single predicted next user message rendered as inline ghost text in an empty c
 _Avoid_: Autocomplete, completion, recommended reply
 
 **Abstention**:
-A deliberate decision to display no Intent Suggestion when context signals or workflow timing are insufficient; a normal outcome, not an error or empty failure.
+A deliberate decision to display no Intent Suggestion, limited to Pre-Gate states such as pending approval, interrupted turns, Soft Backoff, or standalone Q&A; a normal outcome, not an error or empty failure.
 _Avoid_: Empty result, miss, prediction failure
+
+**Fallback Suggestion**:
+A broadly useful Intent Suggestion grounded in the latest reply, such as verifying the result or continuing the stated next step, returned when the model cannot confidently predict the user's exact next message.
+_Avoid_: Default reply, generic hint
 
 **Display Precision**:
 The proportion of shown Intent Suggestions that the user adopts or considers directly aligned with their intended next message.

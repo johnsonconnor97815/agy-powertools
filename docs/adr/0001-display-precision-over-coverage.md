@@ -10,3 +10,5 @@ Composer Intent Prediction deliberately prefers Abstention over low-confidence g
 
 - Some completed turns (such as open-ended Q&A, error-terminated turns, or ambiguous endings) will show no ghost text by design.
 - Offline and local evaluation treat Abstention separately from errors and measure Display Precision alongside Coverage rather than a single accuracy number.
+
+Amended by ADR-0006: when the model is uncertain it now returns a Fallback Suggestion; Abstention is limited to Pre-Gate states.
