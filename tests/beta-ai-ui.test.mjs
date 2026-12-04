@@ -2784,6 +2784,21 @@ test('Composer prediction handles Lexical Tab async window, Backspace keyup rest
   document.dispatchEvent({ type: 'keyup', key: 'Backspace', code: 'Backspace', isComposing: false, target: editor });
   assert.equal(editorWrap.querySelector('.agy-beta-ghost-label')?.textContent, '继续检查输入法场景');
 
+  // 4b) Lexical/Chromium insertText input event or non-empty IME compositionend arriving while DOM text
+  //     is transiently empty MUST NOT mount ghost or let passive sync() mount ghost over committed text!
+  editor.textContent = '';
+  document.dispatchEvent({ type: 'input', inputType: 'insertText', data: '测试', isComposing: false, target: editor });
+  controller.sync();
+  assert.equal(editorWrap.querySelector('[data-testid="agy-composer-ghost-text"]'), null);
+  editor.textContent = '';
+  document.dispatchEvent({ type: 'compositionstart', target: editor });
+  document.dispatchEvent({ type: 'compositionend', data: '测试', target: editor });
+  controller.sync();
+  assert.equal(editorWrap.querySelector('[data-testid="agy-composer-ghost-text"]'), null);
+  document.dispatchEvent({ type: 'keydown', key: 'Backspace', code: 'Backspace', isComposing: false, target: editor });
+  document.dispatchEvent({ type: 'keyup', key: 'Backspace', code: 'Backspace', isComposing: false, target: editor });
+  assert.equal(editorWrap.querySelector('.agy-beta-ghost-label')?.textContent, '继续检查输入法场景');
+
   // 5) Clicking native send-button while editor is non-empty arms submit grace so clearing editor before running=true never flashes old ghost
   editor.textContent = '发送这条消息';
   document.dispatchEvent({ type: 'input', isComposing: false, target: editor });
