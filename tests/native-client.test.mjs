@@ -1646,3 +1646,86 @@ test('running conversations expose named real side questions with individual sta
   summaries['sq-run'].terminationReason = 2;
   assert.deepEqual(Array.from(adapter.runningConversations()[0].sideQuestions, item => item.id), ['sq-wait']);
 });
+
+test('predictionSnapshot reads stable turnId, waiting approval, interrupted status, and turns from native store', () => {
+  const summaries = {
+    'conv-store': { stepCount: 12, lastUserInputStepIndex: 8, waitingSteps: [], interrupted: false },
+    'conv-auto': { stepCount: 2, trajectoryMetadata: { trajectoryType: 23 } }
+  };
+  let agentState = {
+    conversationId: 'conv-store',
+    status: 1,
+    turns: [{ startStepIndex: 5 }, { startStepIndex: 8 }],
+    waitingSteps: [],
+    trajectorySlice: {
+      stepsSlice: { startIndex: 5 },
+      stepsInSlice: [
+        { status: 3, step: { case: 'userInput', value: { userResponse: 'First turn' } } },
+        { status: 3, step: { case: 'plannerResponse', value: { response: 'Done first turn.' } } },
+        { status: 3, step: { case: 'toolCall', value: {} } },
+        { status: 3, step: { case: 'userInput', value: { items: [{ chunk: { case: 'text', value: 'Second turn question' } }] } } },
+        { status: 3, step: { case: 'plannerResponse', value: { response: 'Draft reply', toolCalls: [{ name: 'run_command' }] } } },
+        { status: 3, step: { case: 'plannerResponse', value: { modifiedResponse: 'Final store answer.', response: 'Fallback' } } }
+      ]
+    }
+  };
+  const value = {
+    cascadeContext: { state: { agentStateProvider: { getState: () => agentState } } },
+    store: { getState: () => ({ trajectorySummaries: { summaries } }), dispatch() {} }
+  };
+  const element = { '__reactFiber$fixture': { tag: 10, type: {}, memoizedProps: { value }, return: null } };
+  const context = vm.createContext({
+    document: {
+      querySelector: sel => (String(sel).includes('agent-input-box') || String(sel).includes('Message input') ? element : element),
+      querySelectorAll: () => [element]
+    }
+  });
+  vm.runInContext(readFileSync(new URL('../lib/native-client.js', import.meta.url), 'utf8'), context);
+  const adapter = context.__agyNativeAdapter;
+
+  const normal = JSON.parse(JSON.stringify(adapter.predictionSnapshot('conv-store')));
+  assert.equal(normal.source, 'store');
+  assert.equal(normal.turnId, 's-8-10');
+  assert.equal(normal.turnStartStepIndex, 8);
+  assert.equal(normal.lastStepIndex, 10);
+  assert.equal(normal.pendingApproval, false);
+  assert.equal(normal.interrupted, false);
+  assert.equal(normal.hasAssistantReply, true);
+  assert.deepEqual(normal.turns, [
+    { user: 'First turn', assistant: 'Done first turn.' },
+    { user: 'Second turn question', assistant: 'Final store answer.' }
+  ]);
+
+  // Step status 9 in tail marks pendingApproval true
+  agentState = {
+    ...agentState,
+    trajectorySlice: {
+      stepsSlice: { startIndex: 5 },
+      stepsInSlice: [
+        ...agentState.trajectorySlice.stepsInSlice.slice(0, 4),
+        { status: 9, step: { case: 'toolCall', value: {} } }
+      ]
+    }
+  };
+  const waiting = JSON.parse(JSON.stringify(adapter.predictionSnapshot('conv-store')));
+  assert.equal(waiting.pendingApproval, true);
+  assert.equal(waiting.turnId, 's-8-9');
+
+  // errorMessage or summary.interrupted sets interrupted true
+  agentState = {
+    ...agentState,
+    trajectorySlice: {
+      stepsSlice: { startIndex: 8 },
+      stepsInSlice: [
+        { status: 3, step: { case: 'userInput', value: { userResponse: 'Run check' } } },
+        { status: 4, step: { case: 'errorMessage', value: { error: { message: 'boom' } } } }
+      ]
+    }
+  };
+  const errored = JSON.parse(JSON.stringify(adapter.predictionSnapshot('conv-store')));
+  assert.equal(errored.interrupted, true);
+  assert.equal(errored.pendingApproval, false);
+
+  assert.equal(adapter.predictionSnapshot('conv-auto'), null);
+  assert.equal(adapter.predictionSnapshot('missing-conv'), null);
+});

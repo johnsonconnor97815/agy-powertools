@@ -2563,3 +2563,100 @@ test('Composer prediction v2 keeps turnId stable across virtualized stepCount/in
 
   controller.dispose();
 });
+
+// ---------------------------------------------------------------------------
+// 21. Store-First predictionSnapshot & Active Composer Lifecycle Hardening
+// ---------------------------------------------------------------------------
+test('Composer prediction v2 uses adapter.predictionSnapshot as authority, prevents Enter-submit flash, self-heals stuck IME composition, and remounts ghost on React DOM churn', async () => {
+  const harness = createHarness({
+    enabled: true,
+    language: 'zh-CN',
+    betaComposerPredict: true
+  }, { useFakeTimers: true, initialNow: 50000 });
+  const { h, document, api, env, requests, advanceNow, flushMicrotasks } = harness;
+
+  let storeSnap = {
+    source: 'store',
+    conversationId: 'conv-1',
+    turnId: 's-8-10',
+    pendingApproval: false,
+    interrupted: true,
+    hasAssistantReply: true,
+    turns: [{ user: 'From store', assistant: 'Store reply completed.' }]
+  };
+  env.adapter.predictionSnapshot = cid => (cid === 'conv-1' ? storeSnap : null);
+
+  // Notice: DOM intentionally has a decoy [data-permission-prompt] AND NO conversation step DOM nodes!
+  const editor = h('div', { contenteditable: 'true', role: 'textbox' });
+  const editorWrap = h('div', {}, editor);
+  const convView = h('div', { 'data-testid': 'conversation-view' },
+    h('div', { 'data-permission-prompt': 'true' }, 'Decoy ignored when store authoritative'),
+    h('div', { 'data-testid': 'agent-input-box' }, editorWrap)
+  );
+  document.body.appendChild(convView);
+
+  harness.setRequestHandler(method => {
+    if (method === 'beta.predictIntent') {
+      return { ok: true, suggestion: '验证测试覆盖率' };
+    }
+    return { ok: true };
+  });
+
+  const controller = api.mountBetaAi(env);
+
+  // 1. Store snapshot provides turns, turnId, pendingApproval: false (ignoring decoy DOM), and interrupted: true
+  harness.setRunning(true);
+  harness.emit();
+  harness.setRunning(false);
+  harness.emit();
+  await flushMicrotasks();
+
+  let predReqs = requests.filter(r => r.method === 'beta.predictIntent');
+  assert.equal(predReqs.length, 1);
+  assert.equal(predReqs[0].params.turnId, 's-8-10');
+  assert.equal(predReqs[0].params.pendingApproval, false);
+  assert.equal(predReqs[0].params.interrupted, true);
+  assert.deepEqual(predReqs[0].params.turns, [{ user: 'From store', assistant: 'Store reply completed.' }]);
+  assert.equal(editorWrap.querySelector('.agy-beta-ghost-label')?.textContent, '验证测试覆盖率');
+
+  // 2. React churn removes overlay or strips data-agy-ghost-active -> sync() self-heals & remounts ready ghost!
+  const ghostEl = editorWrap.querySelector('[data-testid="agy-composer-ghost-text"]');
+  ghostEl.remove();
+  editorWrap.removeAttribute('data-agy-ghost-active');
+  controller.sync();
+  assert.equal(editorWrap.getAttribute('data-agy-ghost-active'), 'true');
+  assert.equal(editorWrap.querySelector('.agy-beta-ghost-label')?.textContent, '验证测试覆盖率');
+
+  // 3. IME compositioncancel and explicit event.isComposing === false self-heal stuck isComposing
+  document.dispatchEvent({ type: 'compositionstart', target: editor });
+  assert.equal(editorWrap.querySelector('[data-testid="agy-composer-ghost-text"]'), null);
+  document.dispatchEvent({ type: 'compositioncancel', target: editor });
+  editor.textContent = '';
+  document.dispatchEvent({ type: 'input', target: editor });
+  assert.equal(editorWrap.querySelector('.agy-beta-ghost-label')?.textContent, '验证测试覆盖率');
+
+  document.dispatchEvent({ type: 'compositionstart', target: editor });
+  document.dispatchEvent({ type: 'input', isComposing: false, target: editor });
+  assert.equal(editorWrap.querySelector('.agy-beta-ghost-label')?.textContent, '验证测试覆盖率');
+
+  // 4. User types prompt and presses Enter -> editor clears right before running=true -> MUST NOT flash old ghost!
+  document.activeElement = editor;
+  editor.textContent = '继续下一步';
+  document.dispatchEvent({ type: 'input', target: editor });
+  document.dispatchEvent({ type: 'keydown', key: 'Enter', shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, isComposing: false, target: editor });
+
+  // Editor clears synchronously upon Enter submit while running has not flipped yet
+  editor.textContent = '';
+  document.dispatchEvent({ type: 'input', target: editor });
+  assert.equal(editorWrap.querySelector('[data-testid="agy-composer-ghost-text"]'), null);
+  assert.equal(editorWrap.hasAttribute('data-agy-ghost-active'), false);
+
+  // Even a stray pointerdown inside submit grace for the old turnId will not resurrect the old ghost
+  advanceNow(500);
+  document.dispatchEvent({ type: 'pointerdown', button: 0, isTrusted: true, target: editor });
+  await flushMicrotasks();
+  assert.equal(editorWrap.querySelector('[data-testid="agy-composer-ghost-text"]'), null);
+
+  controller.dispose();
+  assert.equal(document._listenerCount(), 0);
+});

@@ -5263,4 +5263,25 @@ test('Intent Prediction v2: system prompt asks for a fallback suggestion instead
     assert.equal(instr.split('\n').some(line => /or NONE\.\s*$/.test(line)), false);
     assert.ok(/never invent unmentioned errors/i.test(instr));
   }
+
+  // Fallback/DOM mode without sessionContext still abstains locally when interrupted: true
+  let fetchCalled = false;
+  const interruptedDomRes = await predictor.predict({
+    conversationId: 'conv-dom-interrupted',
+    turnId: 't-int',
+    language: 'en',
+    interrupted: true,
+    turns: [{ user: 'Run tests', assistant: 'Running...' }],
+    aiConfig: {
+      ...aiConfig,
+      fetcher: async () => {
+        fetchCalled = true;
+        return makeJsonResponse({ output_text: 'Should not run' });
+      }
+    }
+  });
+  assert.equal(fetchCalled, false);
+  assert.equal(interruptedDomRes.ok, true);
+  assert.equal(interruptedDomRes.abstained, true);
+  assert.equal(interruptedDomRes.reason, 'interrupted-turn');
 });
